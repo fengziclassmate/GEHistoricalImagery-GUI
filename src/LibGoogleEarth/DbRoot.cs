@@ -1,7 +1,10 @@
 ﻿using Keyhole;
 using Keyhole.Dbroot;
+using LibGoogleEarth.Geometry;
 using LibMapCommon;
+using LibMapCommon.Geometry;
 using Microsoft.Extensions.Caching.Memory;
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -43,19 +46,28 @@ public abstract class DbRoot
 		DbRootBuffer = DbRootProto.Parser.ParseFrom(DecompressBuffer(bts));
 	}
 
+	public void ClearCache()
+	{
+		lock (PacketCache)
+		{
+			PacketCache.Clear();
+			LastCacheComact = DateTime.UtcNow;
+		}
+	}
+
 	/// <summary>
 	/// Create a new instance of the Google Earth database
 	/// </summary>
 	/// <param name="cacheDir">path to the cache directory. (default is .\cache\</param>
 	/// <returns>A new instance of the Google Earth database</returns>
-	public static async Task<DbRoot> CreateAsync(Database database, string? cacheDir)
+	public static async Task<DbRoot> CreateAsync(Database database, string? cacheDir, bool refreshCache = false, CancellationToken cancellationToken = default)
 	{
 		var url = database is Database.Default ? DefaultDbRoot.DatabaseUrl : NamedDbRoot.DatabaseUrl(database);
 
 		var cacheDirInfo = cacheDir is null ? null : new DirectoryInfo(cacheDir);
 		cacheDirInfo?.Create();
 
-		var cachedHttpClient = new CachedHttpClient(cacheDirInfo);
+		var cachedHttpClient = new CachedHttpClient(cacheDirInfo, refreshCache, cancellationToken);
 
 		byte[] dbRootBts = await cachedHttpClient.GetBytesIfNewer(url);
 
@@ -73,6 +85,7 @@ public abstract class DbRoot
 	/// <returns>The <see cref="KeyholeTile"/>'s <see cref="TileNode"/></returns>
 	public async Task<TileNode?> GetNodeAsync(KeyholeTile tile)
 	{
+		HttpClient.CancellationToken.ThrowIfCancellationRequested();
 		var packet = await GetQuadtreePacketAsync(tile);
 		return
 			packet?.SparseQuadtreeNode?.SingleOrDefault(n => n.Index == tile.SubIndex)?.Node is IQuadtreeNode n
@@ -80,6 +93,36 @@ public abstract class DbRoot
 			: null;
 	}
 
+	public async Task<DatedRegion[]> GetDateRegionsAsync(KeyholeTile[] regionTiles, int concurrency, TileStats stats, DateOnly minDate, DateOnly maxDate, IProgress<double> progress)
+	{
+		//Build a map of Date to Geometry by unioning the tile polygons for each date together
+		ConcurrentDictionary<DateOnly, DatedRegion> dateTileMap = new();
+		int count = 0;
+		var options = new ParallelOptions() { MaxDegreeOfParallelism = concurrency };
+		await Parallel.ForAsync(0, regionTiles.Length, options, async (i, ct) =>
+		{
+			if (await GetNodeAsync(regionTiles[i]) is not TileNode node)
+				return;
+
+			foreach (var dt in node.GetAllDatedTiles().Where(d => d.Date.Year != 1 && d.Date >= minDate && d.Date <= maxDate))
+			{
+				var dr = dateTileMap.GetOrAdd(dt.Date, d => new DatedRegion(d, stats));
+				dr.AddTile(dt.Tile);
+			}
+
+			double c = Interlocked.Increment(ref count);
+			progress.Report(c / regionTiles.Length);
+		});
+		return dateTileMap.Values.OrderByDescending(v => v.Date).ToArray();
+	}
+
+	public string? GetProviderCopyright(DatedTile tile)
+	{
+		var provider = DbRootBuffer.ProviderInfo
+			.FirstOrDefault(n => n.HasProviderId && n.ProviderId == tile.Provider)
+			?.CopyrightString.Value;
+		return string.IsNullOrEmpty(provider) ? null : provider;
+	}
 
 	[return: NotNullIfNotNull(nameof(terrainTile))]
 	public async Task<T?> GetEarthAssetAsync<T>(IEarthAsset<T>? terrainTile)
@@ -117,6 +160,7 @@ public abstract class DbRoot
 
 		foreach (var path in tile.Indices)
 		{
+			HttpClient.CancellationToken.ThrowIfCancellationRequested();
 			packet = await GetChildCachedAsync(packet, path);
 			if (packet == null)
 				return null;

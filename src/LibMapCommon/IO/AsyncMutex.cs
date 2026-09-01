@@ -2,21 +2,18 @@
 
 internal static class AsyncMutex
 {
-	private const int MaxValueTasks = 10;
-	private static readonly CachedValueTaskSource<IAsyncDisposable> ValueTaskSources = new(MaxValueTasks);
-
 	public static ValueTask<IAsyncDisposable> AcquireAsync(string mutexName, CancellationToken cancellationToken = default)
 	{
 		cancellationToken.ThrowIfCancellationRequested();
 
 		Task? mutexTask = null;
 
-		var taskCompletionSource = ValueTaskSources.GetFreeTaskSource();
+		var taskCompletionSource = new TaskCompletionSource<IAsyncDisposable>(TaskCreationOptions.RunContinuationsAsynchronously);
 		//Create the task before starting so when it starts,
 		//WaitForTask is sure to capture the non-null mutexTask.
-		mutexTask = new Task(WaitForTask, cancellationToken, TaskCreationOptions.DenyChildAttach);
+		mutexTask = new Task(WaitForTask, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach);
 		mutexTask.Start();
-		return taskCompletionSource.GetValueTask();
+		return new ValueTask<IAsyncDisposable>(taskCompletionSource.Task);
 
 		void WaitForTask()
 		{
@@ -50,7 +47,8 @@ internal static class AsyncMutex
 				taskCompletionSource.SetResult(new MutexAwaiter(mutexTask!, releaseEvent));
 
 				// Wait until the release call
-				releaseEvent.Wait(cancellationToken);
+				// Once acquired, only disposal may release ownership, even after cancellation.
+				releaseEvent.Wait();
 				mutex.ReleaseMutex();
 			}
 			catch (OperationCanceledException)

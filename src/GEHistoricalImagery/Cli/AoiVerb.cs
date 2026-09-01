@@ -1,5 +1,4 @@
 ﻿using CommandLine;
-using GEHistoricalImagery;
 using LibEsri;
 using LibGoogleEarth;
 using LibMapCommon;
@@ -9,34 +8,31 @@ namespace GEHistoricalImagery.Cli;
 
 internal abstract class AoiVerb : OptionsBase
 {
-	[Option("region-file", SetName = "Region-File", HelpText = "Path to a kmz, kml, shp, or zipped shapefile containing the region geometry (polygon or polyline with at least three vertices)", MetaValue = "/path/to/region.kmz")]
-	public string? RegionFile { get; set; }
-
-	[Option("region", SetName = "Region", Separator = '+', HelpText = "A list of geographic coordinates which are the vertices of the polygonal area of interest. Vertex coordinates delimiter with a '+'. ", MetaValue = "Lat0,Long0+Lat1,Long1+Lat2,Long2")]
-	public IList<string>? RegionCoordinates { get; set; }
-
-	[Option("lower-left", SetName = "Rectangle-Corners", HelpText = "Geographic coordinate of the lower-left (southwest) corner of the rectangular area of interest.", MetaValue = "LAT,LONG")]
-	public Wgs1984? LowerLeft { get; set; }
-
-	[Option("upper-right", SetName = "Rectangle-Corners", HelpText = "Geographic coordinate of the upper-right (northeast) corner of the rectangular area of interest.", MetaValue = "LAT,LONG")]
-	public Wgs1984? UpperRight { get; set; }
-
-	[Option('z', "zoom", HelpText = "Zoom level [1-23]", MetaValue = "N", Required = true)]
+	[Option('z', "zoom", HelpText = "Zoom level [1-23]", MetaValue = "<N>", Required = true)]
 	public int ZoomLevel { get; set; }
 
-	[Option('p', "parallel", HelpText = $"(Default: ALL_CPUS) Number of concurrent downloads", MetaValue = "N")]
+	[Option("region-file", SetName = "Region-File", HelpText = "Path to a shp, zipped shapefile, kml or kmz region", MetaValue = "<file.kmz>")]
+	public string? RegionFile { get; set; }
+
+	[Option("region", SetName = "Region", Separator = '+', HelpText = "A list of geographic coordinates which are the vertices of the polygonal area of interest. Vertex coordinates delimited with a '+'. ", MetaValue = "<Lt0>,<Ln0>+<Lt1>,<Ln1>+...")]
+	public IList<string>? RegionCoordinates { get; set; }
+
+	[Option("lower-left", SetName = "Rectangle-Corners", HelpText = "Geographic coordinate of the lower-left (southwest) corner of the rectangular area of interest.", MetaValue = "<LAT>,<LONG>")]
+	public Wgs1984? LowerLeft { get; set; }
+
+	[Option("upper-right", SetName = "Rectangle-Corners", HelpText = "Geographic coordinate of the upper-right (northeast) corner of the rectangular area of interest.", MetaValue = "<LAT>,<LONG>")]
+	public Wgs1984? UpperRight { get; set; }
+
+	[Option('p', "parallel", HelpText = $"(Default: ALL_CPUS) Number of concurrent downloads", MetaValue = "<N>")]
 	public int ConcurrentDownload { get; set; }
 
 	protected GeoRegion<Wgs1984> Region { get; set; } = null!;
-
-	protected bool AnyAoiErrors()
+	static AoiVerb()
 	{
-		var errors = GetAoiErrors().ToList();
-		errors.ForEach(Console.Error.WriteLine);
-		return errors.Count > 0;
+		GdalLib.Register();
 	}
 
-	protected IEnumerable<string> GetAoiErrors()
+	protected override IEnumerable<string> GetValidationErrors()
 	{
 		if (ConcurrentDownload <= 0)
 			ConcurrentDownload = Environment.ProcessorCount;
@@ -47,11 +43,31 @@ internal abstract class AoiVerb : OptionsBase
 		else if (ZoomLevel < 1)
 			yield return $"Zoom level: {ZoomLevel} is too small. Min zoom is 1";
 
-		if (RegionFile != null)
-		{
-			foreach (var errorMessage in TryLoadRegionFile())
-				yield return errorMessage;
-		}
+
+        if (RegionFile != null)
+        {
+            IReadOnlyList<RegionFileOption>? options = null;
+            string? loadError = null;
+            try { options = RegionFileLoader.LoadOptions(RegionFile); }
+            catch (Exception ex) { loadError = ex.Message; }
+            if (loadError is not null)
+            {
+                yield return loadError;
+                yield break;
+            }
+            var choices = options!.Select(option => new RegionOption(option)).ToArray();
+            var selected = choices.Length == 1 || Quiet
+                ? choices.FirstOrDefault()?.Option
+                : OptionChooser.WaitForOptions(choices)?.Option;
+            foreach (var option in options!)
+                if (!ReferenceEquals(option, selected)) option.Region.Dispose();
+            if (selected is null)
+            {
+                yield return "No region selected.";
+                yield break;
+            }
+            Region = selected.Region;
+        }
 		else if (RegionCoordinates?.Count >= 3)
 		{
 			var converter = new Wgs1984TypeConverter();
@@ -66,10 +82,10 @@ internal abstract class AoiVerb : OptionsBase
 				coords[i] = coord;
 			}
 
-			Region = GeoRegion<Wgs1984>.Create(coords);
+			Region = GeoRegion<Wgs1984>.Create(coords); 
 		}
 		else if (LowerLeft is null && UpperRight is null)
-			yield return "An area of interest must be specified either with the 'region' option or the 'lower-left' and 'upper-right' options";
+			yield return "An area of interest must be specified either with 'region', 'region-file', or the 'lower-left' and 'upper-right' options";
 		else if (LowerLeft is null)
 			yield return $"Invalid lower-left coordinate.{Environment.NewLine} Location must be in decimal Lat,Long. e.g. 37.58289,-106.52305";
 		else if (UpperRight is null)
@@ -105,19 +121,19 @@ internal abstract class AoiVerb : OptionsBase
 			TileStats rectStats;
 			if (Provider is Provider.Wayback)
 			{
-				var webMerc = Region.ToWebMercator();
+				using var webMerc = Region.Transform<WebMercator>();
 				rectStats = webMerc.GetRectangularRegionStats<EsriTile>(ZoomLevel);
 			}
 			else
 				rectStats = Region.GetRectangularRegionStats<KeyholeTile>(ZoomLevel);
 
-			if (rectStats.TileCount < 100_000)
+			if (rectStats.TileCount < 100_000 || Quiet)
 				yield break;
 
 			string? result;
 			do
 			{
-				Console.Write("""
+				Console.Error.Write("""
 				Warning: the specified region and zoom level spans {0} tiles. This could take a very long time and may fail. Recommended to either decrease the zoom level or shrink the area of interest."
 				Do you want to continue? (y/N)  
 				""", rectStats.TileCount.ToString("N0"));
@@ -129,110 +145,29 @@ internal abstract class AoiVerb : OptionsBase
 		}
 	}
 
-	private IEnumerable<string> TryLoadRegionFile()
-	{
-		RegionFileOption[] options = [];
-		string? loadError = null;
-		try
-		{
-			options = RegionFileLoader.LoadOptions(RegionFile!).ToArray();
-		}
-		catch (Exception ex)
-		{
-			loadError = ex.Message;
-		}
+	protected EsriTile[] GetTiles(GeoRegion<WebMercator> region)
+		=> GetTiles<EsriTile, WebMercator>(region);
 
-		if (loadError is not null)
-		{
-			yield return loadError;
-			yield break;
-		}
+	protected KeyholeTile[] GetTiles(GeoRegion<Wgs1984> region)
+		=> GetTiles<KeyholeTile, Wgs1984>(region);
 
-		if (options.Length == 0)
-		{
-			yield return "Region file doesn't contain any enclosed regions";
-			yield break;
-		}
-		else if (options.Length == 1)
-		{
-			Region = options[0].Region;
-		}
-		else
-		{
-			var prompt = "Select which region to use as the area of interest";
-			Console.WriteLine(prompt);
-			Console.WriteLine(new string('=', prompt.Length));
-
-			var selected = OptionChooser<RegionFileConsoleOption>.WaitForOptions(options.Select(o => new RegionFileConsoleOption(o)).ToArray())?.Option;
-			if (selected is null)
-				yield return "No region was selected";
-			else
-				Region = selected.Region;
-		}
-	}
-
-	private class RegionFileConsoleOption : IConsoleOption
-	{
-		public string DisplayValue { get; }
-		public RegionFileOption Option { get; }
-
-		public RegionFileConsoleOption(RegionFileOption option)
-		{
-			Option = option;
-			DisplayValue = $"<{option.Name} ({AreaString(option.AreaSquareMeters)})>";
-		}
-
-		private static string AreaString(double squareMeters)
-		{
-			if (squareMeters < 1000000)
-			{
-				if (squareMeters < 100)
-					return $"{squareMeters:N2} m^2";
-				else if (squareMeters < 1_000)
-					return $"{squareMeters:N1} m^2";
-				return $"{squareMeters:N0} m^2";
-			}
-			else
-			{
-				var squareKm = squareMeters / 1_000_000;
-				if (squareKm < 10)
-					return $"{squareKm:N3} km^2";
-				else if (squareKm < 100)
-					return $"{squareKm:N2} km^2";
-				else if (squareKm < 1_000)
-					return $"{squareKm:N1} km^2";
-				return $"{squareKm:N0} km^2";
-			}
-		}
-
-		public bool DrawOption() => true;
-	}
-
-	/// <summary>
-	/// Enumerate the tiles that intersect with the AOI region.  Progress is reported as the tiles are being enumerated.
-	/// </summary>
-	protected IEnumerable<TTile> EnumerateTiles<TTile, TCoordinate>(GeoRegion<TCoordinate> region)
-		where TTile : ITile<TTile, TCoordinate>
+	private TTile[] GetTiles<TTile, TCoordinate>(GeoRegion<TCoordinate> region)
+		where TTile : IGeoTile<TTile, TCoordinate>
 		where TCoordinate : IGeoCoordinate<TCoordinate>
 	{
-		var allRectStats = region.Polygons.Select(p => p.GetRectangularRegionStats<TTile>(ZoomLevel)).ToArray();
-		double totalTileCount = allRectStats.Sum(s => s.TileCount);
-		Console.Write("Finding Tiles Inside Region: ");
-		ReportProgress(0);
-		long numTilesChecked = 0;
-
-		for (int i = 0; i < allRectStats.Length; i++)
-		{
-			var polygon = region.Polygons[i];
-			var stats = allRectStats[i];
-			var polygonTiles = polygon.EnumerateTiles<TTile>(stats, () =>
-			{
-				var progress = ++numTilesChecked / totalTileCount;
-				ReportProgress(progress);
-			});
-			foreach (var tile in polygonTiles)
-					yield return tile;
-		}
-		ReplaceProgress("Done!" + Environment.NewLine);
+		ProgressWriter.Instance.BeginProgress("Finding Tiles Inside Region: ");
+		var progress = new Progress<double>(ProgressWriter.Instance.ReportProgress);
+		var regionTiles = region.EnumerateTiles<TTile>(ZoomLevel, progress).Distinct().ToArray();
+		ProgressWriter.Instance.EndProgress();
+		Console.Error.WriteLine("Found {0} tiles inside region.", regionTiles.Length.ToString("N0"));
+		return regionTiles;
 	}
+
+
+    private sealed class RegionOption(RegionFileOption option) : IConsoleOption
+    {
+        public RegionFileOption Option { get; } = option;
+        public string DisplayValue => $"{Option.Name} ({Option.AreaSquareMeters:N0} m^2)";
+        public bool DrawOption() => true;
+    }
 }

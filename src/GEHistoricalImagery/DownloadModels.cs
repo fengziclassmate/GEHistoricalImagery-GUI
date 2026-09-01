@@ -21,6 +21,9 @@ public sealed record DownloadJob
 	public int DownloadParallelism { get; init; }
 	public int SaveParallelism { get; init; }
 	public bool ExactMatch { get; init; }
+    public DateMatchType DateMatch { get; init; } = DateMatchType.Closest;
+    public string OutputFormat { get; init; } = "GTiff";
+    public IReadOnlyDictionary<string, string> CreationOptions { get; init; } = new Dictionary<string, string>();
 	public bool LayerDate { get; init; }
 	public string? TargetSpatialReference { get; init; }
 	public string? CacheDir { get; init; }

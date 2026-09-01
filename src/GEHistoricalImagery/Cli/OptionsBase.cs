@@ -1,16 +1,17 @@
 ﻿using CommandLine;
 
-using GEHistoricalImagery;
-
 namespace GEHistoricalImagery.Cli;
 
 internal abstract class OptionsBase
 {
-	[Option("provider", MetaValue = "TM", Default = Provider.TM, HelpText = "Aerial imagery provider\n [TM]      Google Earth Time Machine\n [Wayback] ESRI World Imagery Wayback")]
+	[Option("provider", MetaValue = "<Provider>", Default = Provider.TM, HelpText = "Aerial imagery provider\n [TM]      Google Earth Time Machine\n [Wayback] ESRI World Imagery Wayback")]
 	public Provider Provider { get; set; }
 
 	[Option("no-cache", HelpText = "Disable local caching", Default = false)]
 	public bool DisableCache { get; set; }
+
+	[Option('q', HelpText = "Quiet mode", Default = false)]
+	public bool Quiet { get; set; }
 	public abstract Task RunAsync();
 
 	string? _cacheDir = null;
@@ -28,7 +29,7 @@ internal abstract class OptionsBase
 			}
 			else if (Environment.GetEnvironmentVariable("GEHistoricalImagery_Cache") is string cd)
 			{
-				_cacheDir = PathHelper.ReplaceUnixHomeDir(cd);
+				_cacheDir = cd.ReplaceUnixHomeDir();
 			}
 			else
 			{
@@ -44,35 +45,12 @@ internal abstract class OptionsBase
 			return _cacheDir;
 		}
 	}
+	protected abstract IEnumerable<string> GetValidationErrors();
 
-
-	public double Progress { get; set; }
-
-	private int lastProgLen;
-	protected void ReportProgress(double progress)
+	protected bool AnyValidationErrors()
 	{
-		lock (this)
-		{
-			if (progress >= Progress)
-			{
-				var p = progress.ToString("P");
-				Console.Write(new string('\b', lastProgLen) + p);
-				lastProgLen = p.Length;
-				Progress = progress;
-			}
-		}
+		List<string> errors = GetValidationErrors().ToList();
+		errors.ForEach(Console.Error.WriteLine);
+		return errors.Count > 0;
 	}
-
-	protected void ReplaceProgress(string text)
-	{
-		var newText = new string('\b', lastProgLen);
-
-		newText = newText + new string(' ', lastProgLen) + newText + text;
-
-		Console.Write(newText);
-		Progress = 0;
-		lastProgLen = 0;
-	}
-
-	protected static string DateString(DateOnly date) => date.ToString("yyyy/MM/dd");
 }

@@ -68,23 +68,15 @@ An irregular polygonal area of interest that crosses the 180°W/180°E meridian 
 ```console
 --region -16.849704,-179.995781+-16.79878,-179.96738+-16.79878,-180.009+-16.829128,-180.03+-16.849704,-180.035866
 ```
-## Using Geometry from a Region File
+## Using Geometry from a KMZ or KML File
 
-The newest and perhaps easiest method to specify a region of interest is to provide a path to a [kmz/kml](https://pro.arcgis.com/en/pro-app/latest/help/data/kml/what-is-kml-.htm), shapefile, or zipped shapefile containing polygons or line strings which define the region of interest. If the supplied kmz/kml file contains more than one geometry suitable for defining a region of interest, GEHistoricalImagery will list all suitable placemarks and prompt you to choose one. Shapefiles are loaded as polygon features; include the `.shp`, `.shx`, `.dbf`, and preferably `.prj` sidecar files. A `.zip` region file must contain exactly one `.shp` plus its sidecar files.
+The newest and perhaps easiest method to specify a region of interest is to provide a path to a [kmz/kml](https://pro.arcgis.com/en/pro-app/latest/help/data/kml/what-is-kml-.htm) file containing polygons or line strings which define the region of interest. If the supplied kmz/kml file contains more than one geometry suitable for defining a region of interest, GEHistoricalImagery will list all suitable placemarks and prompt you to choose one.
 
 ### Example - Using [RegionFile.kmz](./assets/RegionFile.kmz)
 
 Specify the region of interest by supplying the path to a kmz/kml file containing polygons or line strings with >= 2 line segments.
 ```console
 --region-file /path/to/RegionFile.kmz
-```
-Shapefiles can be supplied the same way:
-```console
---region-file /path/to/RegionBoundary.shp
-```
-A zipped shapefile package can also be supplied directly:
-```console
---region-file /path/to/RegionBoundary.zip
 ```
 Because [RegionFile.kmz](./assets/RegionFile.kmz) contains five placemarks suitable for defining a region of interest, GEHistoricalImagery presents a list of the five placemarks' feature-types, names, and approximate areas (in square kilometers). Press the number (or letter, depending on how many options are available), and the command will use the selected placemark's geometry as the region of interest.
 

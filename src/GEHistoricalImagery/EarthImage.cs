@@ -1,17 +1,19 @@
 ﻿using LibMapCommon;
 using LibMapCommon.Geometry;
 using OSGeo.GDAL;
+using OSGeo.OGR;
 using OSGeo.OSR;
+using System.Buffers;
 
 namespace GEHistoricalImagery;
 
-internal class EarthImage<T> : IDisposable where T : IGeoCoordinate<T>
+internal class EarthImage<TSource> : IDisposable where TSource : IGeoCoordinate<TSource>
 {
 	public const int TILE_SZ = 256;
 	protected int Width { get; init; }
 	protected int Height { get; init; }
 
-	protected Dataset? TempDataset { get; init; }
+	protected Dataset TempDataset { get; }
 
 	/// <summary> The x-coordinate of the output dataset's top-left corner relative to global pixel space </summary>
 	protected int RasterX { get; init; }
@@ -19,57 +21,54 @@ internal class EarthImage<T> : IDisposable where T : IGeoCoordinate<T>
 	/// <summary> The y-coordinate of the output dataset's top-left corner relative to global pixel space  </summary>
 	protected int RasterY { get; init; }
 
-	static EarthImage()
-	{
-		GdalLib.Register();
-	}
-
-	public EarthImage(GeoRegion<T> region, int level, string? cacheFile = null)
+	public EarthImage(GeoRegion<TSource> region, int level, string? cacheFile = null)
 	{
 		long globalPixels = TILE_SZ * (1L << level);
 
-		var pixels = region.ToPixelRegion(level);
+		var ll = TSource.Create(region.LeftMostX, region.MinY).GetGlobalPixelCoordinate(level);
+		var ur = TSource.Create(region.RightMostX, region.MaxY).GetGlobalPixelCoordinate(level);
 
-		RasterX = pixels.LeftMostX.ToRoundedInt();
-		RasterY = pixels.MinY.ToRoundedInt();
+		RasterX = ll.X.ToRoundedInt();
+		RasterY = ur.Y.ToRoundedInt();
 
-		Width = (pixels.RightMostX - pixels.LeftMostX).ToRoundedInt();
-		Height = (pixels.MaxY - pixels.MinY).ToRoundedInt();
+		Width = (ur.X - ll.X).ToRoundedInt();
+		Height = (ll.Y - ur.Y).ToRoundedInt();
 		//Allow wrapping around 180/-180
 		if (Width < 0)
 			Width = (int)(Width + globalPixels);
 
-		using var sourceSr = new SpatialReference("");
-		sourceSr.ImportFromEPSG(T.EpsgNumber);
+		using var sourceSr = new SpatialReference(null);
+		sourceSr.Import<TSource>();
 
 		var geoTransform = new GeoTransform
 		{
 			UpperLeft_X = region.LeftMostX,
 			UpperLeft_Y = region.MaxY,
-			PixelWidth = T.Equator / globalPixels,
-			PixelHeight = -T.Equator / globalPixels
+			PixelWidth = TSource.Equator / globalPixels,
+			PixelHeight = -TSource.Equator / globalPixels
 		};
 
 		TempDataset = CreateEmptyDataset(Width, Height, cacheFile);
+		TempDataset.CreateMaskBand(GdalConst.GMF_PER_DATASET);
 		TempDataset.SetSpatialRef(sourceSr);
 		TempDataset.SetGeoTransform(geoTransform);
 	}
-
+	
 	public static Dataset CreateEmptyDataset(int width, int height, string? fileName)
 	{
 		if (string.IsNullOrWhiteSpace(fileName))
 		{
-			using var tifDriver = Gdal.GetDriverByName("MEM");
-			return tifDriver.Create("", width, height, 3, DataType.GDT_Byte, null);
+			using var memDriver = Gdal.GetDriverByName("MEM");
+			return memDriver.Create("", width, height, 3, DataType.GDT_Byte, null);
 		}
 		else
 		{
 			using var tifDriver = Gdal.GetDriverByName("GTiff");
-			return tifDriver.Create(fileName, width, height, 3, DataType.GDT_Byte, null);
+			return tifDriver.Create(fileName, width, height, 3, DataType.GDT_Byte, ["BIGTIFF=YES"]);
 		}
 	}
 
-	public void AddTile(ITile<T> tile, Dataset image)
+	public void AddTile(IGeoTile<TSource> tile, Dataset image)
 	{
 		//Tile's global pixel coordinates of the tile's top-left corner.
 		var gpx = tile.GetTopLeftPixel();
@@ -97,55 +96,47 @@ internal class EarthImage<T> : IDisposable where T : IGeoCoordinate<T>
 			return;
 
 		int bandCount = image.RasterCount;
-		var bandMap = Enumerable.Range(1, bandCount).ToArray();
-		var rasterBuff = GC.AllocateUninitializedArray<byte>(size_x * size_y * bandCount);
-		image.ReadRaster(read_x, read_y, size_x, size_y, rasterBuff, size_x, size_y, bandCount, bandMap, bandCount, size_x * bandCount, 1);
-		TempDataset?.WriteRaster(write_x, write_y, size_x, size_y, rasterBuff, size_x, size_y, bandCount, bandMap, bandCount, size_x * bandCount, 1);
+		using var rasterBuff = MemoryPool<byte>.Shared.Rent(size_x * size_y);
+		var bytes = rasterBuff.Memory.Span;
+		unsafe
+		{
+			fixed (byte* p = bytes)
+			{
+				nint ptr = (nint)p;
+				for (int i = 1; i <= bandCount; i++)
+				{
+					using var srcBand = image.GetRasterBand(i);
+					using var destBand = TempDataset.GetRasterBand(i);
+					srcBand.ReadRaster(read_x, read_y, size_x, size_y, ptr, size_x, size_y, DataType.GDT_Byte, 1, size_x);
+					destBand.WriteRaster(write_x, write_y, size_x, size_y, ptr, size_x, size_y, DataType.GDT_Byte, 1, size_x);
+
+					using var srcMask = srcBand.GetMaskBand();
+					using var destMask = destBand.GetMaskBand();
+					srcMask.ReadRaster(read_x, read_y, size_x, size_y, ptr, size_x, size_y, DataType.GDT_Byte, 1, size_x);
+					destMask.WriteRaster(write_x, write_y, size_x, size_y, ptr, size_x, size_y, DataType.GDT_Byte, 1, size_x);
+				}
+			}
+		}
 	}
 
-	public static GDALWarpAppOptions GetWarpOptions(string target_srs, int cpuCount = 1)
+	public void Save(string path, RasterOptions rasterOptions, string? outSR, int cpuCount, double scale, double offsetX, double offsetY, bool scaleFirst)
 	{
-		string[] parameters =
-		[
-			"-multi",
-			"-wo", $"NUM_THREADS={cpuCount}",
-			"-of", "GTiff",
-			"-ot", "Byte",
-			"-wo", "OPTIMIZE_SIZE=TRUE",
-			"-co", "COMPRESS=JPEG",
-			"-co", "PHOTOMETRIC=YCBCR",
-			"-co", "TILED=TRUE",
-			"-r", "bilinear",
-			"-s_srs", $"EPSG:{T.EpsgNumber}",
-			"-t_srs", target_srs
-		];
-		return new GDALWarpAppOptions(parameters);
-	}
-
-	public void Save(string path, string? outSR, int cpuCount, double scale, double offsetX, double offsetY, bool scaleFirst)
-	{
-		if (TempDataset == null) return;
 		TempDataset.FlushCache();
 
 		Dataset saved;
-
-		if (outSR != null)
+		if (outSR is null)
 		{
-			using var options = GetWarpOptions(outSR, cpuCount);
-			saved = Gdal.Warp(path, [TempDataset], options, reportProgress, null);
+			using OSGeo.GDAL.Driver driver = Gdal.GetDriverByName(rasterOptions.DriverName);
+			saved = driver.CreateCopy(path, TempDataset, 1, rasterOptions.GetCreationOptions(cpuCount), ReportProgress, null);
 		}
 		else
 		{
-			string[] parameters =
-			[
-				"COMPRESS=JPEG",
-				"PHOTOMETRIC=YCBCR",
-				"TILED=TRUE",
-				$"NUM_THREADS={cpuCount}"
-			];
-			using var tifDriver = Gdal.GetDriverByName("GTiff");
-			saved = tifDriver.CreateCopy(path, TempDataset, 1, parameters, reportProgress, null);
+			using GDALWarpAppOptions options = rasterOptions.GetWarpOptions<TSource>(outSR, cpuCount);
+			saved = Gdal.Warp(path, [TempDataset], options, ReportProgress, null);
 		}
+
+		if (saved is null)
+			throw new InvalidOperationException("Raster save failed or was cancelled.");
 
 		using (saved)
 		{
@@ -161,19 +152,30 @@ internal class EarthImage<T> : IDisposable where T : IGeoCoordinate<T>
 
 			saved.SetGeoTransform(geoTransform);
 			saved.FlushCache();
-
 			geoTransform.WriteWorldFile(path);
-		}
 
-		int reportProgress(double Complete, IntPtr Message, IntPtr Data)
-		{
-			var args = new ImageSaveEventArgs(Complete);
-			Saving?.Invoke(this, args);
-			return args.Continue ? 1 : 0;
+			var dxfFilename = Path.ChangeExtension(path, ".dxf");
+			var dxfWriter = new DxfRaster();
+			try
+			{
+				dxfWriter.SetRaster(Path.GetFileName(path), saved.RasterXSize, saved.RasterYSize, geoTransform);
+				dxfWriter.Save(dxfFilename);
+			}
+			catch
+			{
+				Console.Error.WriteLine("Failed to save DXF file: " + dxfFilename);
+			}
 		}
 	}
 
 	public event EventHandler<ImageSaveEventArgs>? Saving;
+
+	private int ReportProgress(double Complete, IntPtr Message, IntPtr Data)
+	{
+		var args = new ImageSaveEventArgs(Complete);
+		Saving?.Invoke(this, args);
+		return args.Continue ? 1 : 0;
+	}
 
 	public void Dispose()
 	{
@@ -185,7 +187,7 @@ internal class EarthImage<T> : IDisposable where T : IGeoCoordinate<T>
 public class ImageSaveEventArgs : EventArgs
 {
 	public double Progress { get; }
-	public bool Continue { get; } = true;
+	public bool Continue { get; set; } = true;
 
 	internal ImageSaveEventArgs(double progress)
 	{

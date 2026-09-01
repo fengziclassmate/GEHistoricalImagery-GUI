@@ -1,103 +1,135 @@
 ﻿using LibMapCommon.IO;
+using System.Net;
 using System.Text;
 
 namespace LibMapCommon;
 
 public class CachedHttpClient
 {
-	private readonly HttpClient HttpClient = new();
-	public DirectoryInfo? CacheDir { get; }
-	public CachedHttpClient(DirectoryInfo? cacheDir)
-	{
-		CacheDir = cacheDir;
-	}
+    // Share connection pools across short-lived queries and download jobs.
+    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
+    });
+    private readonly HttpClient HttpClient;
+    private readonly bool RefreshCache;
+    public DirectoryInfo? CacheDir { get; }
+    public CancellationToken CancellationToken { get; }
 
-	public Task<Stream> GetStreamAsync(string url)
-		=> HttpClient.GetStreamAsync(url);
+    public CachedHttpClient(DirectoryInfo? cacheDir, bool refreshCache = false,
+        CancellationToken cancellationToken = default, HttpClient? httpClient = null)
+    {
+        CacheDir = cacheDir;
+        RefreshCache = refreshCache;
+        CancellationToken = cancellationToken;
+        HttpClient = httpClient ?? SharedHttpClient;
+    }
 
-	public async Task<byte[]> GetBytesIfNewer(string url)
-	{
-		var fileName = UrlToFileName(url);
+    public Task<Stream> GetStreamAsync(string url)
+        => HttpClient.GetStreamAsync(url, CancellationToken);
 
-		var directory = CacheDir?.Exists is true ? CacheDir.FullName : Path.GetTempPath();
-		var filePath = new FileInfo(Path.Combine(directory, fileName));
+    public async Task<byte[]> GetBytesIfNewer(string url)
+    {
+        CancellationToken.ThrowIfCancellationRequested();
+        if (CacheDir?.Exists is not true)
+            return await HttpClient.GetByteArrayAsync(url, CancellationToken);
 
-		await using var mutex = await AsyncMutex.AcquireAsync("Global\\" + HashString(filePath.FullName));
+        var path = Path.Combine(CacheDir.FullName, await UrlToFileNameAsync(url));
+        await using var mutex = await AcquireCacheLockAsync(path);
+        var cached = RefreshCache ? null : await ReadCacheAsync(path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (cached is not null)
+            request.Headers.IfModifiedSince = File.GetLastWriteTimeUtc(path);
+        using var response = await HttpClient.SendAsync(request, CancellationToken);
+        if (cached is not null && response.StatusCode == HttpStatusCode.NotModified)
+            return cached;
+        response.EnsureSuccessStatusCode();
+        var bytes = await response.Content.ReadAsByteArrayAsync(CancellationToken);
+        await WriteCacheAsync(path, bytes, response.Content.Headers.LastModified);
+        return bytes;
+    }
 
-		using var request = new HttpRequestMessage(HttpMethod.Get, url);
+    public Task<byte[]> GetByteArrayAsync(string url, Action<Span<byte>>? postDownloadAction = null)
+        => GetCachedAsync(url, null, async () =>
+        {
+            var data = await HttpClient.GetByteArrayAsync(url, CancellationToken);
+            postDownloadAction?.Invoke(data);
+            return data;
+        });
 
-		if (filePath.Exists)
-			request.Headers.IfModifiedSince = filePath.LastWriteTimeUtc;
+    public Task<byte[]> PostByteArrayAsync(string url, HttpContent content, Action<Span<byte>>? postDownloadAction = null)
+        => GetCachedAsync(url, content, async () =>
+        {
+            using var response = await HttpClient.PostAsync(url, content, CancellationToken);
+            response.EnsureSuccessStatusCode();
+            var data = await response.Content.ReadAsByteArrayAsync(CancellationToken);
+            postDownloadAction?.Invoke(data);
+            return data;
+        });
 
-		using var response = await HttpClient.SendAsync(request);
+    private async Task<byte[]> GetCachedAsync(string url, HttpContent? content, Func<Task<byte[]>> download)
+    {
+        CancellationToken.ThrowIfCancellationRequested();
+        if (CacheDir?.Exists is not true)
+            return await download();
 
-		if (filePath.Exists && response.StatusCode == System.Net.HttpStatusCode.NotModified)
-			return File.ReadAllBytes(filePath.FullName);
-		else
-		{
-			response.EnsureSuccessStatusCode();
-			var fileBytes = await response.Content.ReadAsByteArrayAsync();
-			try
-			{
-				File.WriteAllBytes(filePath.FullName, fileBytes);
+        var path = Path.Combine(CacheDir.FullName, await UrlToFileNameAsync(url, content));
+        await using var mutex = await AcquireCacheLockAsync(path);
+        if (!RefreshCache && await ReadCacheAsync(path) is { } cached)
+            return cached;
 
-				if (response.Content.Headers.LastModified.HasValue)
-					filePath.LastWriteTimeUtc = response.Content.Headers.LastModified.Value.UtcDateTime;
-			}
-			catch (Exception ex)
-			{
-				Console.Error.WriteLine($"Failed to Cache {filePath.FullName}.");
-				Console.Error.WriteLine(ex.Message);
-			}
-			return fileBytes;
-		}
-	}
+        var data = await download();
+        // Refresh skips reads, but writes through so a following download sees the new metadata.
+        await WriteCacheAsync(path, data);
+        return data;
+    }
 
-	/// <summary>
-	/// Download, decrypt and cache a file from Google Earth.
-	/// </summary>
-	/// <param name="url">The Google Earth asset Url</param>
-	/// <returns>The asset's bytes</returns>
-	public async Task<byte[]> GetByteArrayAsync(string url, Action<Span<byte>>? postDownloadAction = null)
-	{
-		if (CacheDir?.Exists is true)
-		{
-			var fileName = UrlToFileName(url);
-			var filePath = Path.Combine(CacheDir.FullName, fileName);
-			await using var mutex = await AsyncMutex.AcquireAsync("Global\\" + fileName);
+    public async Task DeleteCachedPageAsync(string url, HttpContent? content = null)
+    {
+        if (CacheDir is null) return;
+        var path = Path.Combine(CacheDir.FullName, await UrlToFileNameAsync(url, content));
+        await using var mutex = await AcquireCacheLockAsync(path);
+        File.Delete(path);
+    }
 
-			if (File.Exists(filePath) && File.ReadAllBytes(filePath) is byte[] b && b.Length > 0)
-				return b;
-			else
-			{
-				var data = await download();
+    private ValueTask<IAsyncDisposable> AcquireCacheLockAsync(string path)
+        => AsyncMutex.AcquireAsync("Global\\" + HashString(OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path), CancellationToken);
 
-				try
-				{
-					File.WriteAllBytes(filePath, data);
-				}
-				catch (Exception ex)
-				{
-					Console.Error.WriteLine($"Failed to Cache {url}.");
-					Console.Error.WriteLine(ex.Message);
-				}
-				return data;
-			}
-		}
-		else
-			return await download();
+    private async Task<byte[]?> ReadCacheAsync(string path)
+    {
+        try
+        {
+            var bytes = await File.ReadAllBytesAsync(path, CancellationToken);
+            return bytes.Length > 0 ? bytes : null;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
 
-		async Task<byte[]> download()
-		{
-			var data = await HttpClient.GetByteArrayAsync(url);
-			postDownloadAction?.Invoke(data);
-			return data;
-		}
-	}
+    private async Task WriteCacheAsync(string path, byte[] bytes, DateTimeOffset? lastModified = null)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(temporary, bytes, CancellationToken);
+            CancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporary, path, overwrite: true);
+            if (lastModified is { } timestamp)
+                File.SetLastWriteTimeUtc(path, timestamp.UtcDateTime);
+        }
+        catch (IOException ex) { Console.Error.WriteLine($"Failed to cache {path}: {ex.Message}"); }
+        catch (UnauthorizedAccessException ex) { Console.Error.WriteLine($"Failed to cache {path}: {ex.Message}"); }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
 
-	private static string UrlToFileName(string url)
-		=> HashString(url);
+    private async Task<string> UrlToFileNameAsync(string url, HttpContent? content = null)
+        => HashString(content is null ? url : url + await content.ReadAsStringAsync(CancellationToken));
 
-	private static string HashString(string s)
-		=> Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes(s)));
+    private static string HashString(string value)
+        => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes(value)));
 }

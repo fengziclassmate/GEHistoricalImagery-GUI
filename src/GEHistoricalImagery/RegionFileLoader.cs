@@ -1,180 +1,230 @@
-using GEHistoricalImagery.Kml;
 using LibMapCommon;
 using LibMapCommon.Geometry;
 using OSGeo.GDAL;
 using OSGeo.OGR;
+using OSGeo.OSR;
+using System.Globalization;
 using System.IO.Compression;
 
 namespace GEHistoricalImagery;
 
 public sealed record RegionFileOption(
-	string Name,
-	GeoRegion<Wgs1984> Region,
-	double AreaSquareMeters,
-	IReadOnlyDictionary<string, string>? Attributes = null);
+    string Name,
+    GeoRegion<Wgs1984> Region,
+    double AreaSquareMeters,
+    IReadOnlyDictionary<string, string>? Attributes = null);
 
 public static class RegionFileLoader
 {
-	public static IReadOnlyList<RegionFileOption> LoadOptions(string path)
-	{
-		var regionFile = PathHelper.ReplaceUnixHomeDir(path);
-		var extension = Path.GetExtension(regionFile).ToLowerInvariant();
+    public static IReadOnlyList<RegionFileOption> LoadOptions(string path)
+    {
+        var regionFile = path.ReplaceUnixHomeDir();
+        var extension = Path.GetExtension(regionFile).ToLowerInvariant();
 
-		return extension switch
-		{
-			".shp" => LoadShapeFile(regionFile),
-			".zip" => LoadZippedShapeFile(regionFile),
-			".kml" or ".kmz" => LoadKeyholeFile(regionFile),
-			_ => throw new InvalidDataException("Region file must be a kmz, kml, shp, or zipped shapefile.")
-		};
-	}
+        return extension switch
+        {
+            ".shp" => LoadVectorFile(regionFile),
+            ".zip" => LoadZippedShapeFile(regionFile),
+            ".kml" or ".kmz" => LoadKeyholeFile(regionFile),
+            _ => throw new InvalidDataException("Region file must be a kmz, kml, shp, or zipped shapefile.")
+        };
+    }
 
-	private static IReadOnlyList<RegionFileOption> LoadKeyholeFile(string regionFile)
-	{
-		var placemarks = Placemark.LoadFromKeyhole(regionFile)?
-			.Where(p => p.Type is PlacemarkType.LineString or PlacemarkType.Polygon)
-			.ToArray();
+    private static IReadOnlyList<RegionFileOption> LoadKeyholeFile(string regionFile)
+    {
+        if (!File.Exists(regionFile))
+            throw new FileNotFoundException("Region file not found.", regionFile);
 
-		if (placemarks is null)
-			throw new InvalidDataException("Invalid region file.");
+        GdalLib.Register();
+        using var keyhole = KmlFile.Parse(regionFile)
+            ?? throw new InvalidDataException("Invalid KML/KMZ region file.");
 
-		return placemarks
-			.Select(p => new RegionFileOption(p.Name, GeoRegion<Wgs1984>.Create(p.Coordinates), p.GetArea()))
-			.Where(p => p.AreaSquareMeters > 0)
-			.ToArray();
-	}
+        var options = keyhole.Placemarks
+            .Where(placemark => placemark.GeodesicArea > 0)
+            .Select((placemark, index) => CreateOption(placemark, index, Path.GetFileNameWithoutExtension(regionFile)))
+            .ToArray();
 
-	private static IReadOnlyList<RegionFileOption> LoadShapeFile(string regionFile)
-	{
-		if (!File.Exists(regionFile))
-			throw new FileNotFoundException("Region file not found.", regionFile);
+        return options.Length > 0
+            ? options
+            : throw new InvalidDataException("KML/KMZ file does not contain polygon geometry.");
+    }
 
-		var missingSidecars = new[] { ".shx", ".dbf" }
-			.Select(extension => Path.ChangeExtension(regionFile, extension))
-			.Where(path => !File.Exists(path))
-			.ToArray();
-		if (missingSidecars.Length > 0)
-			throw new FileNotFoundException("Shapefile sidecar missing: " + string.Join(", ", missingSidecars));
+    private static IReadOnlyList<RegionFileOption> LoadVectorFile(string regionFile)
+    {
+        if (!File.Exists(regionFile))
+            throw new FileNotFoundException("Region file not found.", regionFile);
 
-		if (!File.Exists(Path.ChangeExtension(regionFile, ".prj")))
-			Console.Error.WriteLine("Warning: shapefile .prj file is missing. Coordinates will be treated as WGS84 longitude/latitude.");
+        var missingSidecars = new[] { ".shx", ".dbf" }
+            .Select(extension => Path.ChangeExtension(regionFile, extension))
+            .Where(sidecar => !File.Exists(sidecar))
+            .ToArray();
+        if (missingSidecars.Length > 0)
+            throw new FileNotFoundException("Shapefile sidecar missing: " + string.Join(", ", missingSidecars));
 
-		GdalLib.Register();
+        GdalLib.Register();
+        using var dataset = Gdal.OpenEx(regionFile, (uint)(GDAL_OF.VECTOR | GDAL_OF.READONLY), null, null, null)
+            ?? throw new InvalidDataException($"Invalid shapefile: {regionFile}");
+        var fallbackName = Path.GetFileNameWithoutExtension(regionFile);
+        var options = new List<RegionFileOption>();
 
-		using var dataSource = Ogr.Open(regionFile, 0);
-		if (dataSource is null)
-			throw new InvalidDataException($"Invalid shapefile: {regionFile}");
+        try
+        {
+            for (int layerIndex = 0; layerIndex < dataset.GetLayerCount(); layerIndex++)
+            {
+                using var layer = dataset.GetLayer(layerIndex);
+                using var layerSrs = layer.GetSpatialRef();
+                if (layerSrs is null)
+                    throw new InvalidDataException("Shapefile coordinate reference system is missing or invalid. Include its original .prj file; coordinates will not be guessed.");
+                Feature? feature;
+                while ((feature = layer.GetNextFeature()) is not null)
+                {
+                    using (feature)
+                    using (var placemark = Placemark.CreatePolygon(feature))
+                    {
+                        if (placemark is not null && placemark.GeodesicArea != 0)
+                            options.Add(CreateOption(placemark, options.Count, fallbackName));
+                    }
+                }
+            }
 
-		var shapePolygons = dataSource.GetPolygons().ToArray();
-		if (shapePolygons.Length == 0)
-			throw new InvalidDataException("Shapefile does not contain polygon geometry.");
+            if (options.Count == 0)
+                throw new InvalidDataException("Shapefile does not contain polygon geometry.");
+            if (options.Count > 1)
+            {
+                using var multi = new Geometry(wkbGeometryType.wkbMultiPolygon);
+                using var sr = new SpatialReference(null);
+                sr.Import<Wgs1984>();
+                multi.AssignSpatialReference(sr);
+                foreach (var option in options)
+                {
+                    using var geometry = option.Region.GetMultiPolygon();
+                    for (int i = 0; i < geometry.GetGeometryCount(); i++)
+                    {
+                        using var polygon = geometry.GetGeometryRef(i);
+                        multi.AddGeometry(polygon);
+                    }
+                }
+                using var union = multi.UnionCascaded()
+                    ?? throw new InvalidDataException("Unable to combine shapefile polygons.");
+                options.Insert(0, new RegionFileOption(fallbackName + " (all features)", GeoRegion<Wgs1984>.Create(union), union.GeodesicArea()));
+            }
+            return options;
+        }
+        catch
+        {
+            foreach (var option in options) option.Region.Dispose();
+            throw;
+        }
+    }
 
-		var region = GeoRegion<Wgs1984>.Create(shapePolygons.Select(p => p.Polygon).ToArray());
-		return
-		[
-			new RegionFileOption(
-				Path.GetFileNameWithoutExtension(regionFile),
-				region,
-				GetApproximateArea(region),
-			null)
-		];
-	}
+    private static RegionFileOption CreateOption(Placemark placemark, int index, string fallbackName)
+    {
+        using var wgs84Geometry = TransformToWgs84(placemark.Geometry);
+        var region = GeoRegion<Wgs1984>.Create(wgs84Geometry);
+        var attributes = placemark.Fields.ToDictionary(
+            field => field.Key,
+            field => Convert.ToString(field.Value, CultureInfo.InvariantCulture) ?? string.Empty,
+            StringComparer.OrdinalIgnoreCase);
+        var name = string.IsNullOrWhiteSpace(placemark.Name)
+            ? index == 0 ? fallbackName : $"{fallbackName} #{index + 1}"
+            : placemark.Name;
 
-	private static IReadOnlyList<RegionFileOption> LoadZippedShapeFile(string zipFile)
-	{
-		if (!File.Exists(zipFile))
-			throw new FileNotFoundException("Region file not found.", zipFile);
+        return new RegionFileOption(name, region, wgs84Geometry.GeodesicArea(), attributes);
+    }
 
-		var tempRoot = Path.Combine(Path.GetTempPath(), "gehistoricalimagery-region-" + Guid.NewGuid().ToString("N"));
-		Directory.CreateDirectory(tempRoot);
+    private static Geometry TransformToWgs84(Geometry sourceGeometry)
+    {
+        var geometry = sourceGeometry.Clone();
+        try
+        {
+            geometry.FlattenTo2D();
+            using var destination = new SpatialReference(null);
+            destination.Import<Wgs1984>();
+            using var source = geometry.GetSpatialReference();
+            if (source is null)
+                throw new InvalidDataException("Region coordinate reference system is missing.");
+            source.ApplyAxisMap();
+            if (source.IsSame(destination, []) == 0)
+            {
+                using var transform = new CoordinateTransformation(source, destination);
+                if (geometry.Transform(transform) != 0)
+                    throw new InvalidDataException("Failed to transform region coordinates to WGS84.");
+            }
+            geometry.AssignSpatialReference(destination);
+            if (!geometry.IsValid())
+                throw new InvalidDataException("Region contains invalid polygon geometry. Repair it in your GIS before importing.");
+            using var envelope = new Envelope();
+            geometry.GetEnvelope(envelope);
+            if (!double.IsFinite(envelope.MinY) || !double.IsFinite(envelope.MaxY) ||
+                !double.IsFinite(envelope.MinX) || !double.IsFinite(envelope.MaxX) ||
+                envelope.MinY < -85.05 || envelope.MaxY > 85.05)
+                throw new InvalidDataException("Region is outside the supported imagery latitude range [-85.05, 85.05].");
+            return geometry;
+        }
+        catch
+        {
+            geometry.Dispose();
+            throw;
+        }
+    }
 
-		try
-		{
-			using var archive = ZipFile.OpenRead(zipFile);
-			var shapeEntries = archive.Entries
-				.Where(entry => entry.Name.Length > 0 && Path.GetExtension(entry.Name).Equals(".shp", StringComparison.OrdinalIgnoreCase))
-				.ToArray();
+    private static IReadOnlyList<RegionFileOption> LoadZippedShapeFile(string zipFile)
+    {
+        if (!File.Exists(zipFile))
+            throw new FileNotFoundException("Region file not found.", zipFile);
 
-			if (shapeEntries.Length == 0)
-				throw new InvalidDataException("Zip file does not contain a shapefile.");
-			if (shapeEntries.Length > 1)
-				throw new InvalidDataException("Zip file must contain exactly one shapefile.");
+        var tempRoot = Path.Combine(Path.GetTempPath(), "gehistoricalimagery-region-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
 
-			string? extractedShapeFile = null;
-			foreach (var entry in archive.Entries.Where(entry => entry.Name.Length > 0))
-			{
-				var destinationPath = GetSafeExtractPath(tempRoot, entry.FullName);
-				Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-				entry.ExtractToFile(destinationPath, overwrite: true);
+        try
+        {
+            using var archive = ZipFile.OpenRead(zipFile);
+            var shapeEntries = archive.Entries
+                .Where(entry => entry.Name.Length > 0 && Path.GetExtension(entry.Name).Equals(".shp", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
 
-				if (ReferenceEquals(entry, shapeEntries[0]))
-					extractedShapeFile = destinationPath;
-			}
+            if (shapeEntries.Length != 1)
+                throw new InvalidDataException("Zip file must contain exactly one shapefile.");
 
-			if (extractedShapeFile is null)
-				throw new InvalidDataException("Zip file does not contain a readable shapefile.");
+            string? extractedShapeFile = null;
+            foreach (var entry in archive.Entries.Where(entry => entry.Name.Length > 0))
+            {
+                var destinationPath = GetSafeExtractPath(tempRoot, entry.FullName);
+                Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+                entry.ExtractToFile(destinationPath, overwrite: true);
+                if (ReferenceEquals(entry, shapeEntries[0]))
+                    extractedShapeFile = destinationPath;
+            }
 
-			return LoadShapeFile(extractedShapeFile)
-				.Select(option => option with
-				{
-					Name = $"{Path.GetFileNameWithoutExtension(zipFile)}:{option.Name}"
-				})
-				.ToArray();
-		}
-		finally
-		{
-			if (Directory.Exists(tempRoot))
-				Directory.Delete(tempRoot, recursive: true);
-		}
-	}
+            if (extractedShapeFile is null)
+                throw new InvalidDataException("Zip file does not contain a readable shapefile.");
 
-	private static string GetSafeExtractPath(string rootDirectory, string entryName)
-	{
-		var normalizedEntryName = entryName.Replace('\\', '/').TrimStart('/');
-		if (normalizedEntryName.Split('/').Any(part => part is "" or "." or ".."))
-			throw new InvalidDataException("Zip file contains an unsafe path.");
+            return LoadVectorFile(extractedShapeFile)
+                .Select(option => option with { Name = $"{Path.GetFileNameWithoutExtension(zipFile)}:{option.Name}" })
+                .ToArray();
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 
-		var rootPath = Path.GetFullPath(rootDirectory);
-		var destinationPath = Path.GetFullPath(Path.Combine(rootPath, normalizedEntryName.Replace('/', Path.DirectorySeparatorChar)));
-		var rootWithSeparator = rootPath.EndsWith(Path.DirectorySeparatorChar)
-			? rootPath
-			: rootPath + Path.DirectorySeparatorChar;
+    private static string GetSafeExtractPath(string rootDirectory, string entryName)
+    {
+        var normalizedEntryName = entryName.Replace('\\', '/').TrimStart('/');
+        if (normalizedEntryName.Split('/').Any(part => part is "" or "." or ".."))
+            throw new InvalidDataException("Zip file contains an unsafe path.");
 
-		if (!destinationPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase))
-			throw new InvalidDataException("Zip file contains an unsafe path.");
+        var rootPath = Path.GetFullPath(rootDirectory);
+        var destinationPath = Path.GetFullPath(Path.Combine(rootPath, normalizedEntryName.Replace('/', Path.DirectorySeparatorChar)));
+        var rootWithSeparator = rootPath.EndsWith(Path.DirectorySeparatorChar)
+            ? rootPath
+            : rootPath + Path.DirectorySeparatorChar;
 
-		return destinationPath;
-	}
+        if (!destinationPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Zip file contains an unsafe path.");
 
-	private static double GetApproximateArea(GeoRegion<Wgs1984> region)
-	{
-		double area = 0;
-		foreach (var polygon in region.Polygons)
-			area += GetApproximateArea(polygon);
-
-		return area;
-	}
-
-	private static double GetApproximateArea(GeoPolygon<Wgs1984> polygon)
-	{
-		double sphericalExcess = 0;
-		foreach (var triangle in polygon.TriangulatePolygon())
-		{
-			var v1 = triangle.Edges[0].Origin;
-			var v2 = triangle.Edges[1].Origin;
-			var v3 = triangle.Edges[2].Origin;
-
-			var A = new Wgs1984(v1.Y, v1.X).ToRectangular();
-			var B = new Wgs1984(v2.Y, v2.X).ToRectangular();
-			var C = new Wgs1984(v3.Y, v3.X).ToRectangular();
-
-			var a = Vector3.GetAngle(A, B, C);
-			var b = Vector3.GetAngle(B, C, A);
-			var c = Vector3.GetAngle(C, A, B);
-
-			sphericalExcess += a + b + c - Math.PI;
-		}
-
-		return sphericalExcess * Math.Pow(WebMercator.Equator / 2 / Math.PI, 2);
-	}
+        return destinationPath;
+    }
 }

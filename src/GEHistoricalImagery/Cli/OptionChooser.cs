@@ -8,17 +8,17 @@
 		bool DrawOption();
 	}
 
-	internal class OptionChooser<T> where T : class, IConsoleOption
+	internal class OptionChooser
 	{
 		private static readonly string INDICES = "0123456789abcdefghijklmnopqrstuvwxyz";
 		public OptionChooser() { }
 
-		public static T? WaitForOptions(T[] options)
+		public static T? WaitForOptions<T>(T[] options) where T : class, IConsoleOption
 			=> options.Length <= INDICES.Length
 			? WaitForSingleCharSelection(options)
 			: WaitForMultiCharSelection(options);
 
-		private static T? WaitForSingleCharSelection(T[] options)
+		private static T? WaitForSingleCharSelection<T>(T[] options) where T : class, IConsoleOption
 		{
 			const string finalOption = "[Esc]  Exit";
 			var dateDict = options.Select((d, i) => new KeyValuePair<char, T>(INDICES[i], d)).ToDictionary();
@@ -31,14 +31,14 @@
 				{
 					if (option.DrawOption())
 						return option;
-					Console.WriteLine();
+					Console.Error.WriteLine();
 					WriteOptions(dateDict, finalOption);
 				}
 			}
 			return null;
 		}
 
-		private static T? WaitForMultiCharSelection(T[] options)
+		private static T? WaitForMultiCharSelection<T>(T[] options) where T : class, IConsoleOption
 		{
 			const string finalOption = "[E]  Exit";
 
@@ -53,33 +53,33 @@
 				{
 					if (option.DrawOption())
 						return option;
-					Console.WriteLine();
+					Console.Error.WriteLine();
 					WriteOptions(dateDict, finalOption);
 				}
 			}
 			return null;
 		}
 
-		private static void WriteOptions<S>(IEnumerable<KeyValuePair<S, T>> dateDict, string finalOption) where S : notnull
+		private static void WriteOptions<S,T>(IEnumerable<KeyValuePair<S, T>> dateDict, string finalOption) where S : notnull where T : class, IConsoleOption
 		{
 			const string spacer = "  ";
 			var entries = dateDict.Select((kvp, i) => $"[{kvp.Key}]  {kvp.Value.DisplayValue}").Append(finalOption).ToArray();
 
 			for (int i = 0; i < entries.Length - 1; i++)
 			{
-				Console.Write(entries[i]);
+				Console.Error.Write(entries[i]);
 
 				var remainingSpace = Console.WindowWidth - Console.CursorLeft;
 				if (remainingSpace < entries[i + 1].Length + spacer.Length)
-					Console.WriteLine();
+					Console.Error.WriteLine();
 				else
-					Console.Write(spacer);
+					Console.Error.Write(spacer);
 			}
 
-			Console.Write(entries[^1]);
+			Console.Error.Write(entries[^1]);
 
 			if (Console.CursorLeft > 0)
-				Console.WriteLine();
+				Console.Error.WriteLine();
 		}
 	}
 }

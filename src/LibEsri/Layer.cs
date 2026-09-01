@@ -1,11 +1,12 @@
 ﻿using LibMapCommon;
 using LibMapCommon.Geometry;
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 
 namespace LibEsri;
 
-public class Layer
+public class Layer : IDatedElement
 {
 	private static readonly XNamespace Ows = "https://www.opengis.net/ows/1.1";
 	public string Title { get; init; }
@@ -39,7 +40,7 @@ public class Layer
 		return new Layer(title, identifier, format, resourceUrl, matrixSets);
 	}
 
-	private string GetMetadataUrl(int level, bool returnGeometry, params string[] outFields)
+	public string GetMetadataQueryUrl(int level)
 	{
 		const string KEY_TEXT = "/World_Imagery";
 
@@ -48,56 +49,63 @@ public class Layer
 		int start = ResourceURL.IndexOf("//") + 2;
 		int end2 = ResourceURL.IndexOf('.', start);
 
-		var newDomain = ResourceURL.Substring(0, start) + "metadata" + ResourceURL.Substring(end2);
+		var newDomain = string.Concat(
+			ResourceURL.AsSpan(0, start),
+			"metadata",
+			ResourceURL.AsSpan(end2));
 
 		int end = newDomain.IndexOf(KEY_TEXT) + KEY_TEXT.Length;
-
-		var retStr = returnGeometry ? "true" : "false";
-		var query = string.Join(",", outFields);
-
-		var url = newDomain.Substring(0, end) + "_Metadata" + Identifier.Replace("WB", "").ToLowerInvariant() +
-			$"/MapServer/{scale}/query?f=json&where=1%3D1&outFields={query}&returnGeometry={retStr}";
-
+		var url = string.Concat(
+			newDomain.AsSpan(0, end),
+			"_Metadata",
+			Identifier.Replace("WB", "").ToLowerInvariant(),
+			$"/MapServer/{scale}/query");
 		return url;
 	}
 
-	public string GetEnvelopeQueryUrl(GeoRegion<WebMercator> region, int level)
+	public static EsriQuery GetPolygonQuery(GeoRegion<WebMercator> region)
 	{
-		var ring = $"%7B%22rings%22%3A{GetRings(region)}%2C%22spatialReference%22%3A%7B%22wkid%22%3A{WebMercator.EpsgNumber}%7D%7D";
-
-		var metadataUrl
-			= GetMetadataUrl(level, returnGeometry: true, "SRC_DATE2")
-			+ "&geometryType=esriGeometryPolygon&spatialRel=esriSpatialRelIntersects&geometry="
-			+ ring;
-		return metadataUrl;
-	}
-
-	private static string GetRings(GeoRegion<WebMercator> region)
-	{
-		string[] rings = new string[region.Polygons.Length];
-		for (int i = 0; i < region.Polygons.Length; i++)
+		var arrayOfRings = new JsonArray();
+		foreach (var polygon in region.GetPolygons())
 		{
-			var poly = region.Polygons[i];
-			string[] points = new string[poly.Edges.Count + 1];
+			int gCount = polygon.GetGeometryCount();
+			for (int i = 0; i < gCount; i++)
+			{
+				var g = polygon.GetGeometryRef(i);
+				var gType = g.GetGeometryType();
+				if (gType is not OSGeo.OGR.wkbGeometryType.wkbLineString)
+					throw new ArgumentException($"Expected geometry type of wkbLinearRing, got {gType}");
+				var pCount = g.GetPointCount();
 
-			for (int j = 0; j < poly.Edges.Count; j++)
-				points[j] = FormattableString.Invariant($"%5B{poly.Edges[j].Origin.X},{poly.Edges[j].Origin.Y}%5D");
-			points[^1] = points[0];
-
-			rings[i] = "%5B" + string.Join("%2C", points) + "%5D";
+				var points = new JsonArray();
+				arrayOfRings.Add(points as JsonNode);
+				double[] point = new double[2];
+				for (int k = 0; k < pCount; k++)
+				{
+					g.GetPoint_2D(k, point);
+					//We only need meter precision for the query, so we can round to int 
+					points.Add(new JsonArray((int)point[0], (int)point[1]) as JsonNode);
+				}
+			}
 		}
-		return "%5B" + string.Join("%2C", rings) + "%5D";
+		return new EsriQuery
+		{
+			OutFields = [ "OBJECTID", "SRC_DATE2" ],
+			SpatialRel = EsrieSriSpatialRel.Intersects,
+			GeometryType = EsriGeometryType.Polygon,
+			InSR = new JsonObject { ["wkid"] = WebMercator.EpsgNumber },
+			Geometry = new JsonObject { ["rings"] = arrayOfRings },
+		};
 	}
-	public string GetPointQueryUrl(EsriTile tile)
-	{
-		var center = tile.Center;
 
-		var metadataUrl
-			= GetMetadataUrl(tile.Level, returnGeometry: false, "SRC_DATE2")
-			+ "&geometryType=esriGeometryPoint&spatialRel=esriSpatialRelIntersects&geometry="
-			+ $"%7B%22spatialReference%22%3A%7B%22wkid%22%3A{WebMercator.EpsgNumber}%7D%2C%22x%22%3A{center.X}%2C%22y%22%3A{center.Y}%7D";
-		return metadataUrl;
-	}
+	public static EsriQuery GetPointQuery(WebMercator center) => new EsriQuery
+	{
+		OutFields = ["SRC_DATE2"],
+		SpatialRel = EsrieSriSpatialRel.Within,
+		GeometryType = EsriGeometryType.Point,
+		InSR = new JsonObject { ["wkid"] = WebMercator.EpsgNumber },
+		Geometry = new JsonObject { ["x"] = center.X, ["y"] = center.Y },
+	};
 
 	public string GetTileMapUrl(EsriTile tile)
 	{
